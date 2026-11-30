@@ -1,25 +1,89 @@
-name: Build WinCore v0.2 EXE
+name: Build & Release WinCore
 
 on:
   push:
     branches: [ "main" ]
+  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build-windows:
+  build:
     runs-on: windows-latest
     steps:
-      - name: Checkout code
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust (versi dikunci supaya build tidak tiba-tiba rusak)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+          components: clippy
 
-      - name: Build Release EXE
-        run: cargo build --release
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
 
-      - name: Upload wincore.exe
+      - name: Clippy
+        run: cargo clippy --release --locked -- -D warnings
+
+      - name: Tes
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Cek exe (tanpa VCRUNTIME, manifest & ikon tertanam)
+        shell: pwsh
+        run: |
+          $exe = "target/release/wincore.exe"
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii -match "VCRUNTIME140") { throw "wincore.exe masih bergantung pada VCRUNTIME140.dll" }
+          if ($ascii -notmatch "asInvoker") { throw "Manifest tidak tertanam" }
+          "Ukuran: {0:N0} KB" -f ((Get-Item $exe).Length / 1KB)
+
+      - name: Siapkan file rilis
+        id: prep
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/wincore.exe dist/wincore.exe
+          $hash = (Get-FileHash dist/wincore.exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path dist/wincore.exe.sha256 -Value "$hash  wincore.exe" -NoNewline -Encoding ascii
+          Copy-Item README.md dist/README.md
+          Compress-Archive -Path dist/wincore.exe, dist/README.md -DestinationPath "dist/WinCore-v$ver-portable.zip" -Force
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "SHA-256: $hash"
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wincore-v0.2-windows
-          path: target/release/wincore.exe
+          name: wincore-v${{ steps.prep.outputs.version }}
+          path: dist/*
+
+      - name: Cek apakah rilis versi ini sudah ada
+        id: exists
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v${{ steps.prep.outputs.version }}" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) { "exists=true" >> $env:GITHUB_OUTPUT } else { "exists=false" >> $env:GITHUB_OUTPUT }
+          $global:LASTEXITCODE = 0
+
+      - name: Publikasikan rilis (hanya saat versi di Cargo.toml naik)
+        if: steps.exists.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.prep.outputs.version }}
+          name: WinCore v${{ steps.prep.outputs.version }}
+          body_path: RELEASE_NOTES.md
+          make_latest: true
+          files: |
+            dist/wincore.exe
+            dist/wincore.exe.sha256
+            dist/WinCore-v${{ steps.prep.outputs.version }}-portable.zip
